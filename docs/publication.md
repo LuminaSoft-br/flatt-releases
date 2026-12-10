@@ -2,7 +2,21 @@
 
 Este documento descreve a manutenção do canal público de instaladores. Para conhecer o aplicativo e baixar uma versão, consulte o [README](../README.md).
 
-## Fluxo de publicação
+## App novo (`new-flattapp`) — a partir da 0.0.9
+
+O app novo substitui o anterior pela mesma atualização automática: ele publica aqui, com os mesmos nomes de arquivo e os mesmos manifestos (`latest.yml`, `latest-mac.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) que os apps instalados já leem. O workflow é o **Release flatt** (`release-flatt.yml`). O código fica no repositório privado `LuminaSoft-br/new-flattapp`, lido com o mesmo `FLATT_SOURCE_READ_TOKEN`, que precisa incluir esse repositório. O release é gravado com o token próprio deste repositório; não há token de escrita entre repositórios.
+
+Passo a passo, sempre igual:
+
+1. No `new-flattapp`: `pnpm run release:flattapp X.Y.Z`, PR e merge na `master`.
+2. Aqui, em **Actions → Release flatt → Run workflow**: `source_ref` = `master` (ou o commit), `version` vazio, `destination` = `draft`.
+3. Abra o rascunho `vX.Y.Z` em **Releases**, baixe e instale ao menos um instalador por cima do app anterior e publique com **Set as the latest release**.
+
+Ensaio sem afetar ninguém: `version` = `X.Y.Z-beta.N` e `destination` = `prerelease`. Só os apps com o canal preview ligado seguem prereleases. Ao terminar, apague o prerelease e a tag. Para só gerar os arquivos, use `destination` = `none`; eles ficam no artifact `flatt-<versão>-release`.
+
+O job monta a release com `apps/desktop/scripts/release-aggregate.mjs` do próprio `new-flattapp`. Ele exige exatamente a lista de instaladores e manifestos do `v0.0.8`, confere tamanho e sha512 de cada arquivo listado, junta os dois macOS em `latest-mac.yml` e completa os manifestos Linux com DEB, RPM e Arch. Os logs seguem a mesma regra de privacidade descrita abaixo (`scripts/private-step.mjs`). O guia do lado do código está em `apps/desktop/docs/lancamento.md` do `new-flattapp`.
+
+## Fluxo de publicação (app anterior, `flatt-app`, até a 0.0.8)
 
 O workflow manual **Build desktop release** neste repositório público compila os cinco alvos em runners padrão do GitHub. O código permanece no repositório privado `LuminaSoft-br/flatt-app`; o workflow recebe o SHA completo de um commit aprovado, lê sua versão e compila todos os destinos a partir desse mesmo commit. `publish=false` prepara um draft verificado para revisão. A instalação consulta as releases públicas sem credencial.
 

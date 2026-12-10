@@ -1,0 +1,264 @@
+name: Release flatt
+
+# Builds the new flatt app (private LuminaSoft-br/new-flattapp) for Windows x64, macOS x64/arm64 and Linux x64/arm64
+# and uploads one release here, with the update manifests installed apps poll (latest.yml, latest-mac.yml,
+# latest-linux.yml, latest-linux-arm64.yml). Same model as build-desktop.yml: the source is read with
+# FLATT_SOURCE_READ_TOKEN, the release is written with this repository's own token, and private build output never
+# reaches the public log (scripts/private-step.mjs). Steps: docs/publication.md, section "App novo".
+#
+# destination:
+# - none: workflow artifact only, nothing published.
+# - draft: draft release; installed apps see nothing until someone publishes it as Latest.
+# - prerelease: publishes a X.Y.Z-beta.N version as a prerelease; only apps on the preview channel follow it.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch or commit of new-flattapp to build
+        type: string
+        default: master
+      version:
+        description: Release version; empty uses the source's product version. X.Y.Z-beta.N rehearses on the beta channel.
+        type: string
+        default: ''
+      destination:
+        description: none (artifact only), draft (draft release) or prerelease (publish a -beta.N version)
+        type: choice
+        options: [none, draft, prerelease]
+        default: draft
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flatt-release-publication
+  cancel-in-progress: false
+
+env:
+  FLATTAPP_TELEMETRY_DISABLED: '1'
+  FLATT_ENCRYPTED_DIAGNOSTICS: '1'
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      channel: ${{ steps.plan.outputs.channel }}
+    steps:
+      - name: Read new-flattapp
+        uses: actions/checkout@v4
+        with:
+          repository: LuminaSoft-br/new-flattapp
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.FLATT_SOURCE_READ_TOKEN }}
+          path: .private-source
+          persist-credentials: false
+          sparse-checkout: apps/desktop/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve commit, version and channel
+        id: plan
+        env:
+          REQUESTED: ${{ inputs.version }}
+          DESTINATION: ${{ inputs.destination }}
+        run: |
+          sha="$(git -C .private-source rev-parse HEAD)"
+          product="$(node -p "require('./.private-source/apps/desktop/package.json').version")"
+          version="${REQUESTED:-$product}"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then channel=stable
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then channel=nightly
+          else echo "release version must be X.Y.Z or X.Y.Z-beta.N, got $version"; exit 1; fi
+          if [ "$DESTINATION" = prerelease ] && [ "$channel" != nightly ]; then
+            echo 'prerelease publishes only -beta.N versions; a stable version goes out as a draft'; exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Source \`$sha\` · version \`$version\` (channel $channel) → $DESTINATION" >> "$GITHUB_STEP_SUMMARY"
+
+  package:
+    name: package ${{ matrix.target }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: win-x64, runner: windows-latest, script: 'package:desktop:win:x64:unsigned', env-file: .env.windows, output: unsigned-artifacts, unsigned-feed: '1' }
+          - { target: mac-x64, runner: macos-15-intel, script: 'package:desktop:mac:x64:unsigned', env-file: .env.macos, output: unsigned-artifacts, unsigned-feed: '1' }
+          - { target: mac-arm64, runner: macos-15, script: 'package:desktop:mac:arm64:unsigned', env-file: .env.macos, output: unsigned-artifacts, unsigned-feed: '1' }
+          - { target: linux-x64, runner: ubuntu-24.04, script: 'package:desktop:linux:x64', env-file: .env.linux, output: artifacts, unsigned-feed: '0' }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, script: 'package:desktop:linux:arm64', env-file: .env.linux, output: artifacts, unsigned-feed: '0' }
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE: .private-source
+      OUTPUT: .private-source/apps/desktop/.desktop-build/targets/${{ matrix.target }}/${{ matrix.output }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read new-flattapp
+        uses: actions/checkout@v4
+        with:
+          repository: LuminaSoft-br/new-flattapp
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.FLATT_SOURCE_READ_TOKEN }}
+          path: .private-source
+          persist-credentials: false
+          show-progress: false
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          package_json_file: .private-source/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Linux packaging prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          # X11 headers: Computer Use helper; musl: system binaries; rpm and bsdtar: rpm and pacman packages.
+          sudo apt-get install -yq --no-install-recommends build-essential libx11-dev libxtst-dev libxext-dev \
+            libxrandr-dev zlib1g-dev musl-tools rpm libarchive-tools
+
+      - name: Release version
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          product="$(node -p "require('./$SOURCE/apps/desktop/package.json').version")"
+          if [ "$VERSION" != "$product" ]; then
+            # A -beta.N rehearsal rewrites the product version in this disposable checkout only.
+            git -C "$SOURCE" config user.name 'flatt-release'
+            git -C "$SOURCE" config user.email 'flatt-release@users.noreply.github.com'
+            node scripts/private-step.mjs version "$SOURCE" pnpm run release:flattapp "$VERSION"
+          fi
+
+      - name: Install
+        run: node scripts/private-step.mjs install "$SOURCE" pnpm install --frozen-lockfile
+
+      - name: Write packaging settings
+        run: |
+          printf '%s\n' 'FLATTAPP_DESKTOP_APP_ID=br.com.luminasoft.flatt' 'FLATTAPP_DESKTOP_AUTO_UPDATE_ENV=production' \
+            > "$SOURCE/apps/desktop/${{ matrix.env-file }}"
+
+      - name: Package
+        env:
+          FLATTAPP_DESKTOP_UPDATE_CHANNEL: ${{ needs.plan.outputs.channel }}
+          FLATTAPP_DESKTOP_UNSIGNED_FEED: ${{ matrix.unsigned-feed }}
+        run: node scripts/private-step.mjs package "$SOURCE" pnpm ${{ matrix.script }}
+
+      - name: Require the official client brand
+        run: |
+          node -e "
+            const record = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'))
+            const profile = record.environment && record.environment.FLATTAPP_CLIENT_BUILD_PROFILE
+            if (profile !== 'official') { console.error('release client build profile must be official, got ' + profile); process.exit(1) }
+          " "$SOURCE/.flattapp-build/client-build-environment.json"
+
+      - name: Upload target installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatt-${{ needs.plan.outputs.version }}-${{ matrix.target }}
+          # Installers, blockmaps and manifests only; the unpacked application stays on the runner.
+          path: |
+            ${{ env.OUTPUT }}/*.exe
+            ${{ env.OUTPUT }}/*.dmg
+            ${{ env.OUTPUT }}/*.zip
+            ${{ env.OUTPUT }}/*.AppImage
+            ${{ env.OUTPUT }}/*.deb
+            ${{ env.OUTPUT }}/*.rpm
+            ${{ env.OUTPUT }}/*.pkg.tar.zst
+            ${{ env.OUTPUT }}/*.blockmap
+            ${{ env.OUTPUT }}/*.yml
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Keep encrypted failure diagnostics only
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-diagnostics-${{ needs.plan.outputs.version }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/flatt-private-build-logs/*.enc.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  release:
+    name: assemble and upload
+    needs: [plan, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Read the release aggregator from new-flattapp
+        uses: actions/checkout@v4
+        with:
+          repository: LuminaSoft-br/new-flattapp
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.FLATT_SOURCE_READ_TOKEN }}
+          path: .private-source
+          persist-credentials: false
+          sparse-checkout: apps/desktop/scripts/release-aggregate.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flatt-${{ needs.plan.outputs.version }}-*
+          path: release-input
+
+      - name: Assemble and verify the release
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          tools="$RUNNER_TEMP/release-tools"
+          mkdir -p "$tools"
+          cp .private-source/apps/desktop/scripts/release-aggregate.mjs "$tools/"
+          npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund js-yaml@4.3.2 >/dev/null
+          node "$tools/release-aggregate.mjs" release-input release-output "$VERSION"
+
+      - name: Upload the assembled release as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatt-${{ needs.plan.outputs.version }}-release
+          path: release-output/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload to this repository's releases
+        if: inputs.destination != 'none'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          DESTINATION: ${{ inputs.destination }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag already exists; delete it or choose another version"; exit 1
+          fi
+          # Created as a draft first so no installed app sees a release while its files are still uploading.
+          prerelease=()
+          [ "$DESTINATION" = prerelease ] && prerelease=(--prerelease)
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft "${prerelease[@]}" --target master \
+            --title "Flatt $VERSION" --notes "Flatt $VERSION" release-output/*
+          if [ "$DESTINATION" = prerelease ]; then
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --prerelease
+            echo "Prerelease: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Draft $tag ready: https://github.com/$GITHUB_REPOSITORY/releases" >> "$GITHUB_STEP_SUMMARY"
+          fi
