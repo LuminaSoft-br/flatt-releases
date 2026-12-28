@@ -12,6 +12,8 @@ Passo a passo, sempre igual:
 2. Aqui, em **Actions → Release flatt → Run workflow**: `source_ref` = `master` (ou o commit), `version` vazio, `destination` = `draft`.
 3. Abra o rascunho `vX.Y.Z` em **Releases**, baixe e instale ao menos um instalador por cima do app anterior e publique com **Set as the latest release**.
 
+Para publicar em um horário marcado, rode **Publish draft at a set time** com a tag do rascunho, o horário em UTC e o commit de origem, no máximo cinco horas e meia antes. Ele confere o rascunho, espera e publica como Latest; cancelar a execução cancela a publicação.
+
 Ensaio sem afetar ninguém: `version` = `X.Y.Z-beta.N` e `destination` = `prerelease`. Só os apps com o canal preview ligado seguem prereleases. Ao terminar, apague o prerelease e a tag. Para só gerar os arquivos, use `destination` = `none`; eles ficam no artifact `flatt-<versão>-release`.
 
 O job monta a release com `apps/desktop/scripts/release-aggregate.mjs` do próprio `new-flattapp`. Ele exige exatamente a lista de instaladores e manifestos do `v0.0.8`, confere tamanho e sha512 de cada arquivo listado, junta os dois macOS em `latest-mac.yml` e completa os manifestos Linux com DEB, RPM e Arch. Os logs seguem a mesma regra de privacidade descrita abaixo (`scripts/private-step.mjs`). O guia do lado do código está em `apps/desktop/docs/lancamento.md` do `new-flattapp`.

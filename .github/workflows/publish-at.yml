@@ -1,0 +1,70 @@
+name: Publish draft at a set time
+
+# Waits for a set time and publishes a finished draft as Latest, so installed apps and the site can offer it then.
+# Dispatch it within five and a half hours of that time. Cancel the run to call the publication off.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release to publish (vX.Y.Z)
+        type: string
+        required: true
+      at:
+        description: Publication time in UTC, for example 2026-12-29T00:00:00Z
+        type: string
+        required: true
+      source_sha:
+        description: Source commit the draft must have been built from
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flatt-publish-at
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      AT: ${{ inputs.at }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Check the draft
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must be vX.Y.Z"; exit 1; }
+          wait=$(( $(date -u -d "$AT" +%s) - $(date -u +%s) ))
+          [ "$wait" -le 20000 ] || { echo "too early: ${wait}s ahead, at most 20000s"; exit 1; }
+          [ "$(gh release view "$TAG" -R "$REPO" --json isDraft --jq .isDraft)" = true ] || { echo "$TAG is not a draft"; exit 1; }
+          gh release download "$TAG" -R "$REPO" -p release-inventory.json -p latest.yml
+          [ "$(jq -r '"v" + .version + " " + .sourceSha' release-inventory.json)" = "$TAG $SOURCE_SHA" ] || { echo "inventory does not match"; exit 1; }
+          grep -qx "version: ${TAG#v}" latest.yml
+          # Every inventoried file is uploaded, whole.
+          diff <(jq -r '.files[] | "\(.name) \(.size)"' release-inventory.json | sort) \
+            <(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[] | select(.name != "release-inventory.json") | "\(.name) \(.size)"' | sort)
+
+      - name: Wait for the publication time
+        run: |
+          wait=$(( $(date -u -d "$AT" +%s) - $(date -u +%s) ))
+          if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+
+      - name: Publish as Latest
+        run: |
+          # A draft replaced or withdrawn while this waited is not published.
+          gh release download "$TAG" -R "$REPO" -p release-inventory.json -O now.json
+          cmp now.json release-inventory.json
+          gh release edit "$TAG" -R "$REPO" --draft=false --latest
+          for _ in $(seq 20); do
+            if curl -fsSL "https://github.com/$REPO/releases/latest/download/latest.yml" | grep -qx "version: ${TAG#v}"; then
+              echo "$TAG is Latest"; exit 0
+            fi
+            sleep 15
+          done
+          echo "latest.yml does not serve $TAG yet"; exit 1
