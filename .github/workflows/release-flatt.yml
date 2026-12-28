@@ -223,12 +223,13 @@ jobs:
       - name: Assemble and verify the release
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          SHA: ${{ needs.plan.outputs.sha }}
         run: |
           tools="$RUNNER_TEMP/release-tools"
           mkdir -p "$tools"
           cp .private-source/apps/desktop/scripts/release-aggregate.mjs "$tools/"
           npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund js-yaml@4.3.2 >/dev/null
-          node "$tools/release-aggregate.mjs" release-input release-output "$VERSION"
+          node "$tools/release-aggregate.mjs" release-input release-output "$VERSION" "$SHA"
 
       - name: Upload the assembled release as an artifact
         uses: actions/upload-artifact@v4
